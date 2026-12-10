@@ -1,0 +1,22 @@
+# System and editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Local settings and anything secret: never published
+.claude/
+.env
+.env.*
+*.local
+*.key
+*.pem
+credentials*.json
+client_secret*.json
+token*.json
+
+# Logs and temporary files
+*.log
+*.tmp
+node_modules/
