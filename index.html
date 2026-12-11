@@ -191,6 +191,14 @@ textarea:focus{border-color:var(--purple)}
 
 .empty{color:var(--muted);padding:56px 0}
 .foot{margin-top:64px;color:var(--muted);font-size:13px}
+/* Google connection: one quiet line under the title */
+.conn{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:-4px 0 18px;font-size:13px;color:var(--muted)}
+.conn .dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+.conn.live .dot{background:#5fe0a0;box-shadow:0 0 8px #5fe0a0}
+.conn.warn .dot{background:#f0b45a}
+.conn .btn{min-height:34px;padding:4px 14px;font-size:13px}
+.conn .msg{flex-basis:100%;color:var(--soft)}
+.conn .msg:empty{display:none}
 .toast{position:fixed;inset:auto 0 calc(24px + env(safe-area-inset-bottom)) 0;margin:0 auto;width:max-content;max-width:calc(100% - 32px);
   display:flex;gap:16px;align-items:center;color:var(--text);background:#2d2f4d;border:1px solid var(--purple);border-radius:20px;padding:14px 22px;box-shadow:0 12px 40px rgba(4,4,12,.6)}
 .toast:not(:popover-open){display:none}
@@ -217,6 +225,7 @@ textarea:focus{border-color:var(--purple)}
 <canvas id="net" aria-hidden="true"></canvas>
 <main class="wrap">
   <h1>My Neural Net</h1>
+  <div class="conn" id="conn" aria-live="polite"></div>
   <p class="summary" id="summary"></p>
   <div class="areas" id="previews" role="group" aria-label="Today, calendar, approvals and tomorrow"></div>
   <section class="todaylist" id="section" aria-live="off"></section>
@@ -258,8 +267,16 @@ const NO_VENTURE = 'No venture';
 const ventures = () => [...new Set([...PARENTS, ...items.map(i => i.parent).filter(Boolean)]),
   ...(items.some(i => !i.parent) ? [NO_VENTURE] : [])];
 const OWNER = Data.owner;
-/* Changes show at once and are saved in the background; if saving fails, say so rather than fail quietly. */
-const save = promise => promise.catch(e => { console.error(e); toast(`That change shows here but did not reach your Sheet: ${e.message}`); });
+/* Changes show at once and are saved in the background. If saving fails the change stays on screen, is listed
+   as not saved under the title, and can be sent again; nothing is marked saved until the Sheet accepts it. */
+const unsaved = [];
+const save = run => run().catch(e => {
+  console.error(e);
+  unsaved.push({run, what: e.what || 'A change', why: e.message});
+  if (e.auth) gconn.expired = true;
+  renderConn();
+  toast(`Not saved to your Sheet: ${e.what || 'a change'}. ${e.message}`);
+});
 const unreadFor = id => handoffs.filter(h => h.itemId === id && h.status === 'Unread').length;
 
 /* ---------- state ---------- */
@@ -462,7 +479,7 @@ function calendarView(){
 
 /* ---------- approvals: requests from either AI, from the Approvals tab ---------- */
 function approvalsView(){
-  const answer = (a,status,reply='') => { save(Data.answerApproval(a,status,reply)); state.asking=null; render(status==='Pending' ? 'yes'+a.id : 'redo'+a.id); };
+  const answer = (a,status,reply='') => { save(() => Data.answerApproval(a,status,reply)); state.asking=null; render(status==='Pending' ? 'yes'+a.id : 'redo'+a.id); };
   const card = a => {
     const pending = a.status === 'Pending', asking = state.asking === a.id;
     const box = asking && el('textarea',{'aria-label':'Your question or change','data-key':'q'+a.id+'text',placeholder:'What should change, or what do you need to know?',
@@ -512,7 +529,7 @@ function handoffsView(){
       const text = box.value.trim(); if (!text){ box.focus(); return; }
       const to = from === 'Claude' ? 'ChatGPT' : from === 'ChatGPT' ? 'Claude' : (t.it?.ai || 'Claude');
       const entry = {date:iso(0), itemName:t.name, from, to, message:text, status:'Unread', resolved:'', notes:'', itemId:t.id};
-      handoffs.push(entry); save(Data.addHandoff(entry));
+      handoffs.push(entry); save(() => Data.addHandoff(entry));
       delete state.drafts[k]; render(k+'text');
     };
     const send = to => el('a',{class:'btn'+(last!==to?' go':''),'data-key':k+to,target:'_blank',rel:'noopener noreferrer',
@@ -523,7 +540,7 @@ function handoffsView(){
       t.notes.length ? t.notes.map(n => el('div',{class:'msg'},el('b',{},`${n.from} to ${n.to} · ${fmtDate(n.date)}${n.status === 'Unread' ? ' · Unread' : ''}`),n.message))
         : el('p',{class:'small'},'No notes yet.'),
       el('div',{class:'chips'}, send('Claude'), send('ChatGPT'),
-        unread.length ? el('button',{type:'button',class:'btn','data-key':k+'read',onclick:() => { unread.forEach(n => save(Data.markHandoffRead(n))); render(k+'text'); }},'Mark read') : []),
+        unread.length ? el('button',{type:'button',class:'btn','data-key':k+'read',onclick:() => { unread.forEach(n => save(() => Data.markHandoffRead(n))); render(k+'text'); }},'Mark read') : []),
       box,
       el('div',{class:'chips'}, ['Claude','ChatGPT',OWNER].map(f => el('button',{type:'button',class:'btn','data-key':k+'from'+f,onclick:() => saveNote(f)},`Save as ${f}`))));
   };
@@ -731,13 +748,13 @@ function renderRecord(it){
   const before = it.pct ?? 0;
   const range = el('input',{type:'range',min:0,max:100,step:5,value:it.pct ?? 0,'aria-label':'Percent complete','data-key':'range',
     oninput:e => { it.pct = Number(e.target.value); refreshBar(it); },
-    onchange:() => { if (it.pct > before) addWin(it); save(Data.saveItem(it,['pct'])); render(); renderRecord(it); }});
-  const bump = n => { it.pct = Math.min(100, Math.max(0, (it.pct ?? 0)+n)); if (n > 0) addWin(it); save(Data.saveItem(it,['pct'])); render(); renderRecord(it); };
+    onchange:() => { if (it.pct > before) addWin(it); save(() => Data.saveItem(it,['pct'])); render(); renderRecord(it); }});
+  const bump = n => { it.pct = Math.min(100, Math.max(0, (it.pct ?? 0)+n)); if (n > 0) addWin(it); save(() => Data.saveItem(it,['pct'])); render(); renderRecord(it); };
   const go = el('a',{class:'btn go',href:aiUrl(it),target:'_blank',rel:'noopener noreferrer','data-key':'ai',
     onclick:() => copyMessage(it)}, `Open in ${it.ai}`);
   const note = el('textarea',{'aria-label':'Next action','data-key':'next',
     oninput:e => { it.next = e.target.value; go.href = aiUrl(it); },
-    onchange:() => { save(Data.saveItem(it,['next'])); render(); }});
+    onchange:() => { save(() => Data.saveItem(it,['next'])); render(); }});
   note.value = it.next;
   const docs = links(it.links);
   const facts = [['Contact or place',it.place],['Opened',it.opened && fmtDate(it.opened)],['Due',it.due && fmtDate(it.due)],['Started in',it.origin],['Last updated by',it.by]].filter(x => x[1]);
@@ -757,7 +774,7 @@ function renderRecord(it){
     el('h3',{},'Notes'), el('div',{class:'box'}, it.notes || 'No notes yet.'),
     el('h3',{},'Details'), el('div',{class:'box'}, facts.map(([k,v]) => `${k}: ${v}`).join('\n')),
     el('h3',{},'Move to'),
-    el('div',{class:'chips'}, CATEGORIES.map(a => chip(a, it.area===a, 'm'+a, () => { it.area=a; save(Data.saveItem(it,['area'])); render(); renderRecord(it); }))),
+    el('div',{class:'chips'}, CATEGORIES.map(a => chip(a, it.area===a, 'm'+a, () => { it.area=a; save(() => Data.saveItem(it,['area'])); render(); renderRecord(it); }))),
     el('h3',{},'Stage'),
     el('div',{class:'chips'}, STAGES.map(s => chip(s, it.stage===s, 's'+s, () => setStage(it,s)))),
     el('h3',{},'Percent complete'),
@@ -766,7 +783,7 @@ function renderRecord(it){
       range,
       el('button',{type:'button',class:'btn','aria-label':'Up 5 percent','data-key':'plus',onclick:() => bump(5)},'+')),
     el('h3',{},'Priority (5 is highest)'),
-    el('div',{class:'chips num'}, [1,2,3,4,5].map(n => chip(String(n), it.priority===n, 'p'+n, () => { it.priority=n; save(Data.saveItem(it,['priority'])); render(); renderRecord(it); })))));
+    el('div',{class:'chips num'}, [1,2,3,4,5].map(n => chip(String(n), it.priority===n, 'p'+n, () => { it.priority=n; save(() => Data.saveItem(it,['priority'])); render(); renderRecord(it); })))));
   dlg.scrollTop = top;
   if (keep) dlg.querySelector(`[data-key="${CSS.escape(keep)}"]`)?.focus({preventScroll:true});
 }
@@ -783,10 +800,10 @@ function setStage(it,stage){
   else if (was.stage === 'Done') removeWin(it);
   else if (was.stage === 'Not started') addWin(it);
   if (stage === 'Done') it.pct = 100;
-  save(Data.saveItem(it,['stage','pct']));
+  save(() => Data.saveItem(it,['stage','pct']));
   if (stage === 'Done' || was.stage === 'Done'){
     dlg.close(); render('v-'+state.view);
-    if (stage === 'Done') toast(`Moved “${it.name}” to the Archive.${winCount() >= goal() ? ' Daily goal reached.' : ''}`, 'Undo', () => { it.stage=was.stage; it.pct=was.pct; save(Data.saveItem(it,['stage','pct'])); state.view=was.view; removeWin(it); if (earlier) addWin(it,earlier.kind); render(`q${it.id}`); });
+    if (stage === 'Done') toast(`Moved “${it.name}” to the Archive.${winCount() >= goal() ? ' Daily goal reached.' : ''}`, 'Undo', () => { it.stage=was.stage; it.pct=was.pct; save(() => Data.saveItem(it,['stage','pct'])); state.view=was.view; removeWin(it); if (earlier) addWin(it,earlier.kind); render(`q${it.id}`); });
     else toast(`Reopened “${it.name}”. It is back in Active.`);
   } else { render(); renderRecord(it); }
 }
@@ -897,13 +914,124 @@ function press(name){
 }
 addEventListener('gamepadconnected', () => { if (!polling){ polling = true; poll(); } });
 
-Data.load().then(d => {
+async function loadData(){
+  const d = await Data.load();
   ({items, handoffs, approvals} = d);
   TYPES = d.lists.type; STAGES = d.lists.stage; PARENTS = d.lists.parent; CATEGORIES = d.lists.area; ORIGINS = d.lists.origin;
   $('.foot').textContent = Data.mode === 'live' ? 'Connected to your Google Sheet. Changes are saved there.'
     : 'Preview with sample data. Edits last until you reload and are not written to your Sheet.';
   render();
-}).catch(e => { console.error(e); $('#summary').textContent = `Could not load your Sheet: ${e.message}`; });
+  return d;
+}
+loadData().catch(e => { console.error(e); $('#summary').textContent = `Could not load your Sheet: ${e.message}`; });
+
+/* ---------- Google sign-in and Sheet choice ----------
+   Google Identity Services (token model) signs you in; the Google Picker chooses the Sheet. The only permission
+   asked for is drive.file, which lets this page open only files you pick in the picker. The access token lives
+   in memory and is gone on reload; only the chosen file's ID and name are remembered on this device.
+   The values below are public identifiers, not secrets. */
+const GOOGLE = {
+  clientId: '284390097185-k4mo7rhkumr7u53g5h461kd35tef3nqk.apps.googleusercontent.com',
+  apiKey: 'AIzaSyCeRa4BWed4OabvThjp_FNFbMwL6QbQq-U',          /* restricted to the Picker API and this site */
+  appId: '284390097185',
+  scope: 'https://www.googleapis.com/auth/drive.file'
+};
+const gconn = {token:'', expires:0, file: stored('mnn-sheet', null), live:false, busy:'', expired:false, msg:''};
+const getToken = async () => {
+  if (gconn.token && Date.now() < gconn.expires - 60e3) return gconn.token;
+  gconn.expired = true; renderConn();
+  const e = new Error('Your Google sign-in has expired. Reconnect to keep saving.'); e.auth = true; throw e;
+};
+const script = src => new Promise((ok, no) => {
+  if (document.querySelector(`script[src="${src}"]`)) return ok();
+  const s = document.createElement('script'); s.src = src; s.async = true;
+  s.onload = ok; s.onerror = () => no(new Error('Could not load Google sign-in. Check your connection and try again.'));
+  document.head.append(s);
+});
+let tokenClient = null;
+async function signIn(){
+  await script('https://accounts.google.com/gsi/client');
+  return new Promise((ok, no) => {
+    const done = r => {
+      if (r.error) return no(new Error(r.error === 'access_denied' ? 'Google sign-in was cancelled or permission was not given.' : `Google sign-in failed (${r.error}).`));
+      if (!google.accounts.oauth2.hasGrantedAllScopes(r, GOOGLE.scope)) return no(new Error('Google sign-in did not grant access to the files you choose.'));
+      gconn.token = r.access_token; gconn.expires = Date.now() + Number(r.expires_in || 3600) * 1000; gconn.expired = false; ok();
+    };
+    tokenClient ??= google.accounts.oauth2.initTokenClient({client_id: GOOGLE.clientId, scope: GOOGLE.scope, callback: () => {}});
+    tokenClient.callback = done;
+    tokenClient.error_callback = e => no(new Error(e.type === 'popup_closed' ? 'The Google sign-in window was closed before finishing.'
+      : e.type === 'popup_failed_to_open' ? 'The Google sign-in window was blocked. Allow pop-ups for this page and try again.' : 'Google sign-in failed.'));
+    tokenClient.requestAccessToken({prompt: ''});
+  });
+}
+async function pickSheet(){
+  await script('https://apis.google.com/js/api.js');
+  await new Promise((ok, no) => gapi.load('picker', {callback: ok, onerror: () => no(new Error('Could not load the Google file picker.'))}));
+  return new Promise(ok => {
+    const view = new google.picker.DocsView(google.picker.ViewId.SPREADSHEETS).setMode(google.picker.DocsViewMode.LIST);
+    new google.picker.PickerBuilder().addView(view).setOAuthToken(gconn.token).setDeveloperKey(GOOGLE.apiKey).setAppId(GOOGLE.appId)
+      .setTitle('Choose your Sheet').setCallback(r => {
+        if (r.action === google.picker.Action.PICKED){ const f = r.docs[0]; ok({id: f.id, name: f.name}); }
+        else if (r.action === google.picker.Action.CANCEL) ok(null);
+      }).build().setVisible(true);
+  });
+}
+const step = async (busy, fn) => {
+  gconn.busy = busy; gconn.msg = ''; renderConn();
+  try { await fn(); } catch(e){ console.error(e); gconn.msg = e.message; }
+  gconn.busy = ''; renderConn();
+};
+async function openSheet(){
+  Data.connect(getToken, gconn.file.id);
+  try {
+    const d = await loadData();
+    gconn.live = true; gconn.file.name = d.title; keep('mnn-sheet', gconn.file);
+  } catch(e){
+    /* back to sample rows, which stay in memory and never reach any Sheet */
+    gconn.live = false; Data.disconnect(); await loadData();
+    if (e.auth) throw e;
+    throw new Error(`Could not read “${gconn.file.name}”: ${e.message} The page is back on sample data.`);
+  }
+}
+const connectGoogle = () => step('Signing in…', async () => {
+  await signIn();
+  if (gconn.live){ await retryUnsaved(); return; }                /* a reconnect after the sign-in expired */
+  if (gconn.file) await openSheet(); else await chooseSheet(true);
+});
+const chooseSheet = inner => (inner === true ? x => x() : fn => step('Opening the picker…', fn))(async () => {
+  if (!gconn.token || Date.now() > gconn.expires - 60e3) await signIn();
+  const f = await pickSheet();
+  if (!f) return;
+  gconn.file = f; keep('mnn-sheet', f);
+  await openSheet();
+});
+async function retryUnsaved(){
+  const list = unsaved.splice(0);
+  for (const u of list) await save(u.run);
+  if (!unsaved.length && list.length) toast(`Saved ${list.length === 1 ? 'the change' : `${list.length} changes`} that had not reached your Sheet.`);
+}
+function disconnectGoogle(){
+  if (gconn.token) google.accounts.oauth2.revoke(gconn.token, () => {});
+  Object.assign(gconn, {token:'', expires:0, live:false, expired:false, msg:''});
+  unsaved.length = 0;
+  Data.disconnect();
+  loadData().then(renderConn);
+}
+function renderConn(){
+  const g = gconn, b = (label, fn, key) => el('button', {type:'button', class:'btn', 'data-key':key, onclick:fn, disabled: !!g.busy}, label);
+  const state = g.busy ? [g.busy]
+    : g.live && g.expired ? [`Connected to: ${g.file.name}. Sign-in expired`, b('Reconnect', connectGoogle, 'gconnect')]
+    : g.live ? [`Connected to: ${g.file.name}`, b('Choose another Sheet', chooseSheet, 'gchoose')]
+    : g.token ? ['Signed in. Running on sample data until you choose your Sheet.', b('Choose your Sheet', chooseSheet, 'gchoose')]
+    : ['Running on sample data.' + (g.file ? ` Your Sheet “${g.file.name}” opens after you connect.` : ''), b('Connect Google', connectGoogle, 'gconnect')];
+  const notSaved = unsaved.length ? [`Not saved yet: ${unsaved.map(u => u.what).join('; ')}. ${unsaved.at(-1).why}`,
+    g.live && !g.expired ? b('Try again', () => step('Saving…', retryUnsaved), 'gretry') : ''] : [];
+  $('#conn').className = 'conn' + (g.live && !g.expired && !unsaved.length ? ' live' : g.live || g.msg ? ' warn' : '');
+  $('#conn').replaceChildren(el('span', {class:'dot', 'aria-hidden':'true'}), ...state.map(x => typeof x === 'string' ? el('span', {}, x) : x),
+    g.live || g.token ? b('Disconnect', disconnectGoogle, 'gdisc') : '',
+    el('span', {class:'msg'}, [g.msg, ...notSaved].filter(Boolean).map(x => typeof x === 'string' ? el('span', {}, x + ' ') : x)));
+}
+renderConn();
 document.fonts?.ready.then(syncScrub);
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
 

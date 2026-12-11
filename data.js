@@ -2,16 +2,16 @@
    DATA MODULE: every read and write of the Google Sheet goes through this file, and nothing else in the
    page knows about tabs, rows or columns.
 
-   Today it runs on SAMPLE rows kept in memory, laid out exactly like the Sheet (row 1 = headers).
-   Going live later only touches this file: the sign-in step calls Data.connect(getToken), where getToken
-   returns a short-lived Google access token. No passwords, keys or tokens are stored here.
+   Until you connect it runs on SAMPLE rows kept in memory, laid out exactly like the Sheet (row 1 = headers).
+   After sign-in the page calls Data.connect(getToken, spreadsheetId), where getToken returns a short-lived
+   Google access token held in memory only. No passwords, secrets or tokens are stored here.
    ===================================================================================================== */
 'use strict';
 const Data = (() => {
 
   const CONFIG = {
-    /* The Sheet's ID is not a secret: it opens nothing without the owner's own Google sign-in. */
-    spreadsheetId: '1qs7NLkv1VdpsVC7xpG5qimAF6esUPzHmxnQyReCGYwg',
+    /* Which Sheet to use is not set here: you choose it with the Google file picker after signing in,
+       and the page passes its ID to Data.connect(). */
     tabs: {items:'Sheet1', handoffs:'Handoff Log', approvals:'Approvals'},
     /* Each field is matched to the header text in row 1, so moving columns around in the Sheet is safe.
        Renaming a header is not: change it here too. */
@@ -120,31 +120,39 @@ const Data = (() => {
     return {
       mode: 'sample',
       readTab: async tab => tabs[tab].map(r => r.slice()),
+      readTitle: async () => 'Sample data',
       writeCells: async (tab, rowNumber, cells) => { cells.forEach(([col, v]) => tabs[tab][rowNumber-1][col] = v); },
       appendRow: async (tab, {row}) => { tabs[tab].push(row.slice()); },
       readDropdowns: async () => null          /* the preview uses CONFIG.lists */
     };
   }
 
-  /* The live Sheet, through the Google Sheets API. Not switched on yet: the sign-in step will provide getToken.
+  /* The live Sheet, through the Google Sheets API, switched on by Data.connect() after sign-in.
      Values are sent as if typed (USER_ENTERED) so that dates land as real dates like the rest of your column,
      but every text value is sent with a leading apostrophe, which Sheets keeps as plain text: nothing the AIs
      or anyone else typed can turn into a formula, a number or a date. */
   const sheetValue = (field, v) => typeof v === 'number' ? v
     : v === '' ? '' : DATES.has(field) && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : `'${v}`;
-  function SheetsBackend(getToken){
-    const base = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(CONFIG.spreadsheetId)}`;
+  function SheetsBackend(getToken, spreadsheetId){
+    const base = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}`;
     const q = tab => `'${tab.replace(/'/g,"''")}'`;
     async function call(path, opts={}){
       const token = await getToken();
       const res = await fetch(base + path, {...opts, headers:{Authorization:`Bearer ${token}`, 'Content-Type':'application/json'}});
-      if (!res.ok) throw new Error(`Google Sheets answered ${res.status}`);
+      if (!res.ok){
+        let why = ''; try { why = (await res.json()).error?.message || ''; } catch(e) {}
+        const err = new Error(res.status === 401 ? 'Your Google sign-in has expired. Reconnect to keep saving.'
+          : `Google Sheets answered ${res.status}${why ? ': ' + why : ''}`);
+        if (res.status === 401) err.auth = true;
+        throw err;
+      }
       return res.json();
     }
     const values = async range => (await call(`/values/${encodeURIComponent(range)}?valueRenderOption=FORMATTED_VALUE`)).values || [];
     return {
       mode: 'live',
       readTab: tab => values(q(tab)),
+      readTitle: async () => (await call('?fields=properties.title')).properties.title,
       writeCells: (tab, rowNumber, cells) => call('/values:batchUpdate', {method:'POST', body:JSON.stringify({valueInputOption:'USER_ENTERED',
         data: cells.map(([col, v, field]) => ({range:`${q(tab)}!${colName(col)}${rowNumber}`, values:[[sheetValue(field, v)]]}))})}),
       appendRow: (tab, {row, fields}) => call(`/values/${encodeURIComponent(q(tab)+'!A1')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
@@ -165,20 +173,23 @@ const Data = (() => {
 
   let backend = SampleBackend();
 
-  /* Find a row by its key at the moment of writing, so sorting or inserting rows in the Sheet never
+  /* Rows are found by their key at the moment of writing, so sorting or inserting rows in the Sheet never
      sends a change to the wrong row. */
-  async function locate(kind, match){
-    const tab = CONFIG.tabs[kind], rows = await backend.readTab(tab);
-    const map = headerMap(kind, rows[0]);
-    const found = parse(kind, rows).map((o, i) => [o, i+2]).filter(([o]) => match(o));
-    return {tab, map, rows: found.map(([, n]) => n)};
+  /* Only cells whose value really differs from what the Sheet holds now are sent; fields named in
+     `always` (the "Added/Updated By" signature on item edits) are sent every time. */
+  async function writeFields(kind, match, fields, always=[]){
+    const tab = CONFIG.tabs[kind], all = await backend.readTab(tab);
+    const map = headerMap(kind, all[0]);
+    const found = parse(kind, all).map((o, i) => [o, i+2]).filter(([o]) => match(o));
+    if (!found.length) throw new Error(`Could not find that row in "${tab}".`);
+    for (const [now, n] of found){
+      const cells = Object.entries(fields).filter(([f, v]) => f in map && (always.includes(f) || String(cell(f, now[f])) !== String(cell(f, v))))
+        .map(([f, v]) => [map[f], cell(f, v), f]);
+      if (cells.some(([, , f]) => !always.includes(f))) await backend.writeCells(tab, n, cells);
+    }
   }
-  async function writeFields(kind, match, fields){
-    const {tab, map, rows} = await locate(kind, match);
-    if (!rows.length) throw new Error(`Could not find that row in "${tab}".`);
-    const cells = Object.entries(fields).filter(([f]) => f in map).map(([f, v]) => [map[f], cell(f, v), f]);
-    for (const n of rows) await backend.writeCells(tab, n, cells);
-  }
+  /* label a save so a failure can say what did not reach the Sheet */
+  const labelled = (what, promise) => promise.catch(e => { e.what = what; throw e; });
   async function append(kind, obj){
     const tab = CONFIG.tabs[kind], header = (await backend.readTab(tab))[0];
     await backend.appendRow(tab, toRow(kind, header, obj));
@@ -206,14 +217,14 @@ const Data = (() => {
         const header = (await backend.readTab(CONFIG.tabs.items))[0], map = headerMap('items', header);
         for (const f of Object.keys(lists)) if (rules[map[f]]?.length) lists[f] = rules[map[f]];
       }
-      return {items, handoffs, approvals, lists};
+      return {items, handoffs, approvals, lists, title: await backend.readTitle()};
     },
 
     /* Save the named fields of an item, found by Item ID, and sign the row as Whitney. */
     saveItem(item, fields){
       item.by = CONFIG.owner;
       const changes = Object.fromEntries([...fields, 'by'].map(f => [f, item[f]]));
-      return writeFields('items', o => o.id === item.id, changes);
+      return labelled(`${fields.join(' and ')} on “${item.name}”`, writeFields('items', o => o.id === item.id, changes, ['by']));
     },
 
     /* A new item takes the next Item ID after the highest one in the Sheet (ITEM-001, ITEM-002 ...).
@@ -239,18 +250,20 @@ const Data = (() => {
       entry.status = 'Read';
       const match = entry.id ? o => o.id === entry.id
         : o => !o.id && o.itemId === entry.itemId && o.date === entry.date && o.from === entry.from && o.message === entry.message;
-      return writeFields('handoffs', match, {status:'Read'});
+      return labelled(`marking a note on “${entry.itemName}” as read`, writeFields('handoffs', match, {status:'Read'}));
     },
 
     /* Approvals: Approve, Decline or Ask a question fill in Status, Whitney's Reply and Answered Date.
        Changing an answer puts it back to Pending and clears those. */
     answerApproval(approval, status, reply=''){
       Object.assign(approval, {status, reply, answered: status === 'Pending' ? '' : today()});
-      return writeFields('approvals', o => o.id === approval.id, {status, reply:approval.reply, answered:approval.answered});
+      return labelled(`your answer on “${approval.itemName}”`, writeFields('approvals', o => o.id === approval.id, {status, reply:approval.reply, answered:approval.answered}));
     },
 
-    /* The sign-in step will call this with a function that returns a fresh access token. */
-    connect(getToken){ backend = SheetsBackend(getToken); },
+    /* After sign-in: getToken returns the in-memory access token, spreadsheetId is the file chosen in the picker.
+       disconnect() goes back to sample rows, which are only ever kept in memory. */
+    connect(getToken, spreadsheetId){ backend = SheetsBackend(getToken, spreadsheetId); },
+    disconnect(){ backend = SampleBackend(); },
 
     today
   };

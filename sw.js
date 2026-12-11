@@ -1,6 +1,6 @@
 // Network first, so updates show right away; cache is the offline fallback.
 // Only the app's own files and fonts are cached, never Sheet data.
-const CACHE = 'my-neural-net-v4';
+const CACHE = 'my-neural-net-v5';
 const SHELL = ['./', 'index.html', 'data.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {
