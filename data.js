@@ -176,14 +176,15 @@ const Data = (() => {
   /* Rows are found by their key at the moment of writing, so sorting or inserting rows in the Sheet never
      sends a change to the wrong row. */
   /* Only cells whose value really differs from what the Sheet holds now are sent; fields named in
-     `always` (the "Added/Updated By" signature on item edits) are sent every time. */
-  async function writeFields(kind, match, fields, always=[]){
+     `always` (the "Added/Updated By" signature on item edits) are sent every time; fields named in
+     `ifBlank` (Resolved Date) are only filled in where the Sheet's cell is still empty. */
+  async function writeFields(kind, match, fields, always=[], ifBlank=[]){
     const tab = CONFIG.tabs[kind], all = await backend.readTab(tab);
     const map = headerMap(kind, all[0]);
     const found = parse(kind, all).map((o, i) => [o, i+2]).filter(([o]) => match(o));
     if (!found.length) throw new Error(`Could not find that row in "${tab}".`);
     for (const [now, n] of found){
-      const cells = Object.entries(fields).filter(([f, v]) => f in map && (always.includes(f) || String(cell(f, now[f])) !== String(cell(f, v))))
+      const cells = Object.entries(fields).filter(([f, v]) => f in map && !(ifBlank.includes(f) && text(now[f])) && (always.includes(f) || String(cell(f, now[f])) !== String(cell(f, v))))
         .map(([f, v]) => [map[f], cell(f, v), f]);
       if (cells.some(([, , f]) => !always.includes(f))) await backend.writeCells(tab, n, cells);
     }
@@ -244,13 +245,13 @@ const Data = (() => {
       await append('handoffs', entry);
       return entry;
     },
-    /* Found by Handoff ID. A row the AIs left without an ID is recognised by its item, date, sender and
+    /* Sets Status to Read and, if the row has none yet, Resolved Date to today. Found by Handoff ID. A row the AIs left without an ID is recognised by its item, date, sender and
        message together instead. */
     markHandoffRead(entry){
-      entry.status = 'Read';
+      entry.status = 'Read'; entry.resolved ||= today();
       const match = entry.id ? o => o.id === entry.id
         : o => !o.id && o.itemId === entry.itemId && o.date === entry.date && o.from === entry.from && o.message === entry.message;
-      return labelled(`marking a note on “${entry.itemName}” as read`, writeFields('handoffs', match, {status:'Read'}));
+      return labelled(`marking a note on “${entry.itemName}” as read`, writeFields('handoffs', match, {status:'Read', resolved:today()}, [], ['resolved']));
     },
 
     /* Approvals: Approve, Decline or Ask a question fill in Status, Whitney's Reply and Answered Date.
